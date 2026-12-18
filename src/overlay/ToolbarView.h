@@ -16,6 +16,7 @@ enum class ToolbarAction {
     ToolPen,
     ToolMosaic,
     ToolText,
+    ScrollCapture,
     Ocr,
     Undo,
     SaveAs,

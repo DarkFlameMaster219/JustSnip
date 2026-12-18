@@ -11,6 +11,7 @@ namespace {
 
 constexpr UINT kMsgTrayIcon = WM_APP + 1;
 constexpr int kHotkeyIdCapture = 1;
+constexpr UINT_PTR kTimerStartScroll = 3001;
 
 } // namespace
 
@@ -105,6 +106,14 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             TriggerCapture();
             return 0;
 
+        case WM_TIMER:
+            if (wParam == kTimerStartScroll) {
+                KillTimer(hwnd, kTimerStartScroll);
+                StartPendingScrollCapture();
+                return 0;
+            }
+            break;
+
         case kMsgTrayIcon:
             if (lParam == WM_LBUTTONUP) {
                 TriggerCapture();
@@ -129,6 +138,10 @@ LRESULT TrayApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     ConfigStore::Save(config_);
                     return 0;
                 case IDM_TRAY_EXIT:
+                    if (scrollSession_) {
+                        scrollSession_->CancelAndClose();
+                        scrollSession_.reset();
+                    }
                     if (overlay_) {
                         overlay_->CancelAndClose();
                         overlay_.reset();
@@ -236,15 +249,41 @@ bool TrayApp::RegisterCaptureHotkey(UINT modifiers, UINT vk) {
 }
 
 void TrayApp::TriggerCapture() {
+    if (scrollSession_ && scrollSession_->IsActive()) {
+        scrollSession_->CancelAndClose();
+        scrollSession_.reset();
+    }
     if (overlay_ && overlay_->IsActive()) {
         return;
     }
     overlay_ = std::make_unique<CaptureOverlay>();
-    const bool started = overlay_->StartCapture(hInstance_, hwnd_, [this]() {
-        // Defer unique_ptr release safely via message or leave idle empty shell until next capture
-    });
+    const bool started = overlay_->StartCapture(
+        hInstance_,
+        hwnd_,
+        [this]() {},
+        [this](const RECT& screenRect) {
+            ScheduleScrollCapture(screenRect);
+        });
     if (!started) {
         overlay_.reset();
+    }
+}
+
+void TrayApp::ScheduleScrollCapture(const RECT& screenRect) {
+    pendingScrollRect_ = screenRect;
+    hasPendingScrollRect_ = true;
+    // Brief 60ms delay ensures DWM fully clears CaptureOverlay before Frame 0 is captured
+    SetTimer(hwnd_, kTimerStartScroll, 60, nullptr);
+}
+
+void TrayApp::StartPendingScrollCapture() {
+    if (!hasPendingScrollRect_) return;
+    hasPendingScrollRect_ = false;
+
+    scrollSession_ = std::make_unique<ScrollCaptureSession>();
+    const bool started = scrollSession_->Start(hInstance_, hwnd_, pendingScrollRect_, [this]() {});
+    if (!started) {
+        scrollSession_.reset();
     }
 }
 

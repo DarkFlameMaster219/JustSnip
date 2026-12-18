@@ -2,6 +2,7 @@
 
 #include "app/Config.h"
 #include "overlay/CaptureOverlay.h"
+#include "scroll/ScrollCaptureSession.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -28,6 +29,8 @@ private:
 
     bool RegisterCaptureHotkey(UINT modifiers, UINT vk);
     void TriggerCapture();
+    void ScheduleScrollCapture(const RECT& screenRect);
+    void StartPendingScrollCapture();
     void OpenSettings();
 
     HINSTANCE hInstance_ = nullptr;
@@ -39,6 +42,9 @@ private:
 
     AppConfig config_{};
     std::unique_ptr<CaptureOverlay> overlay_;
+    std::unique_ptr<ScrollCaptureSession> scrollSession_;
+    RECT pendingScrollRect_{};
+    bool hasPendingScrollRect_ = false;
 };
 
 } // namespace justsnip

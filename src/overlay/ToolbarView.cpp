@@ -110,6 +110,26 @@ void DrawButtonIcon(
             }
             break;
         }
+        case ToolbarAction::ScrollCapture: {
+            // Sleek long-page frame with downward scroll arrow
+            ComPtr<ID2D1StrokeStyle> style;
+            D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+            factory->CreateStrokeStyle(&props, nullptr, 0, &style);
+            // Outer tall scroll bars on left & right
+            const float hw = 6.2f * s;
+            const float hh = 6.8f * s;
+            rt->DrawLine(D2D1::Point2F(cx - hw, cy - hh), D2D1::Point2F(cx - hw, cy + hh), brush.Get(), 1.6f * s, style.Get());
+            rt->DrawLine(D2D1::Point2F(cx + hw, cy - hh), D2D1::Point2F(cx + hw, cy + hh), brush.Get(), 1.6f * s, style.Get());
+            // Center vertical arrow pointing downward
+            rt->DrawLine(D2D1::Point2F(cx, cy - 5.8f * s), D2D1::Point2F(cx, cy + 5.2f * s), brush.Get(), stroke, style.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 3.3f * s, cy + 2.0f * s), D2D1::Point2F(cx, cy + 5.6f * s), brush.Get(), stroke, style.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 3.3f * s, cy + 2.0f * s), D2D1::Point2F(cx, cy + 5.6f * s), brush.Get(), stroke, style.Get());
+            // Small upper chevron indicating continuous scroll
+            rt->DrawLine(D2D1::Point2F(cx - 2.6f * s, cy - 3.2f * s), D2D1::Point2F(cx, cy - 0.8f * s), brush.Get(), 1.4f * s, style.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 2.6f * s, cy - 3.2f * s), D2D1::Point2F(cx, cy - 0.8f * s), brush.Get(), 1.4f * s, style.Get());
+            break;
+        }
         case ToolbarAction::Ocr: {
             // Corner brackets + horizontal scan bar
             const float h = 6.8f * s;
@@ -260,6 +280,7 @@ void ToolbarView::Layout(
         {ToolbarAction::ToolMosaic, L"马赛克", false},
         {ToolbarAction::ToolText, L"文字", false},
         {ToolbarAction::None, nullptr, true},
+        {ToolbarAction::ScrollCapture, L"截长图 (滚动截图)", false},
         {ToolbarAction::Ocr, L"提取文字 (OCR)", false},
         {ToolbarAction::Undo, L"撤销 (Ctrl+Z)", false},
         {ToolbarAction::SaveAs, L"另存为 (Ctrl+S)", false},

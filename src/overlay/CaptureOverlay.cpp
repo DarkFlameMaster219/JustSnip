@@ -63,7 +63,11 @@ CaptureOverlay::~CaptureOverlay() {
     CancelAndClose();
 }
 
-bool CaptureOverlay::StartCapture(HINSTANCE hInstance, HWND ownerWindow, OnClosedCallback onClosed) {
+bool CaptureOverlay::StartCapture(
+    HINSTANCE hInstance,
+    HWND ownerWindow,
+    OnClosedCallback onClosed,
+    OnScrollCaptureCallback onScrollCapture) {
     if (hwnd_) {
         return false;
     }
@@ -71,6 +75,7 @@ bool CaptureOverlay::StartCapture(HINSTANCE hInstance, HWND ownerWindow, OnClose
     hInstance_ = hInstance;
     ownerWindow_ = ownerWindow;
     onClosed_ = std::move(onClosed);
+    onScrollCapture_ = std::move(onScrollCapture);
     closing_ = false;
     ocrBusy_ = false;
     toastVisible_ = false;
@@ -1072,6 +1077,10 @@ void CaptureOverlay::OnKeyDown(WPARAM vk) {
         CompleteToSaveAs();
         return;
     }
+    if (!ctrl && vk == 'L' && mode_ == OverlayMode::Selected) {
+        StartScrollCapture();
+        return;
+    }
     if (ctrl && vk == 'C' && mode_ == OverlayMode::Selected) {
         CompleteToClipboard();
         return;
@@ -1154,8 +1163,9 @@ void CaptureOverlay::ExecuteToolbarAction(ToolbarAction action) {
         case ToolbarAction::ToolArrow:   ToggleTool(ToolType::Arrow); break;
         case ToolbarAction::ToolPen:     ToggleTool(ToolType::Pen); break;
         case ToolbarAction::ToolMosaic:  ToggleTool(ToolType::Mosaic); break;
-        case ToolbarAction::ToolText:    ToggleTool(ToolType::Text); break;
-        case ToolbarAction::Ocr:         RunOcrOnSelection(); break;
+        case ToolbarAction::ToolText:      ToggleTool(ToolType::Text); break;
+        case ToolbarAction::ScrollCapture: StartScrollCapture(); break;
+        case ToolbarAction::Ocr:           RunOcrOnSelection(); break;
         case ToolbarAction::Undo:
             if (annotations_.Undo()) {
                 UpdateToolbarLayout();
@@ -1205,6 +1215,30 @@ void CaptureOverlay::CompleteToSaveAs() {
         SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         SetFocus(hwnd_);
         RenderFrame();
+    }
+}
+
+void CaptureOverlay::StartScrollCapture() {
+    CommitTextEdit(true);
+    const RECT selPx = GetSelectionPixelRect();
+    const int selW = selPx.right - selPx.left;
+    const int selH = selPx.bottom - selPx.top;
+    if (selW < 32 || selH < 48) {
+        ShowToast(L"选区太小，请拉大后再开始截长图");
+        return;
+    }
+
+    RECT screenRect{
+        frame_.originX + selPx.left,
+        frame_.originY + selPx.top,
+        frame_.originX + selPx.right,
+        frame_.originY + selPx.bottom};
+
+    auto scrollCb = std::move(onScrollCapture_);
+    onScrollCapture_ = nullptr;
+    CancelAndClose();
+    if (scrollCb) {
+        scrollCb(screenRect);
     }
 }
 

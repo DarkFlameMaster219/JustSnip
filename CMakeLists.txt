@@ -36,6 +36,8 @@ add_library(JustSnipCore STATIC
     src/capture/WindowDetector.cpp
     src/export/ImageExporter.h
     src/export/ImageExporter.cpp
+    src/scroll/ImageStitcher.h
+    src/scroll/ImageStitcher.cpp
     src/ocr/OcrTextNormalizer.h
     src/ocr/OcrTextNormalizer.cpp
 )
@@ -72,6 +74,8 @@ add_executable(JustSnip WIN32
     src/overlay/ToolbarView.cpp
     src/overlay/CaptureOverlay.h
     src/overlay/CaptureOverlay.cpp
+    src/scroll/ScrollCaptureSession.h
+    src/scroll/ScrollCaptureSession.cpp
     src/ocr/NativeOcr.h
     src/ocr/NativeOcr.cpp
     src/ocr/OcrResultDialog.h

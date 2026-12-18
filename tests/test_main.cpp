@@ -4,6 +4,7 @@
 #include "capture/WindowDetector.h"
 #include "export/ImageExporter.h"
 #include "ocr/OcrTextNormalizer.h"
+#include "scroll/ImageStitcher.h"
 
 #include <d2d1.h>
 #include <objbase.h>
@@ -240,6 +241,231 @@ void TestOcrTextNormalizer() {
     EXPECT(joined == L"第一行\r\nSecond Line");
 }
 
+std::vector<uint8_t> MakeTexturedDoc(int w, int h) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * 4 * h, 0);
+    for (int y = 0; y < h; ++y) {
+        const int lineBand = y / 18;
+        for (int x = 0; x < w; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4;
+            // Rich deterministic per-row + per-column content simulating text lines & graphics
+            const uint8_t r = static_cast<uint8_t>((y * 7 + x * 3 + lineBand * 41) & 0xFF);
+            const uint8_t g = static_cast<uint8_t>((y * 13 + (x / 4) * 19 + ((y % 18 < 10 && x % 9 < 5) ? 90 : 0)) & 0xFF);
+            const uint8_t b = static_cast<uint8_t>((y * 5 + x * 11 + lineBand * 29) & 0xFF);
+            buf[off + 0] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+            buf[off + 3] = 255;
+        }
+    }
+    return buf;
+}
+
+std::vector<uint8_t> SliceDocFrame(const std::vector<uint8_t>& doc, int w, int yOffset, int viewH) {
+    const size_t stride = static_cast<size_t>(w) * 4;
+    std::vector<uint8_t> frame(stride * viewH);
+    std::memcpy(frame.data(), doc.data() + static_cast<size_t>(yOffset) * stride, stride * viewH);
+    return frame;
+}
+
+void TestScrollStitcherBasicAndSticky() {
+    // 1. Standard multi-frame document stitching with varied scroll steps
+    const int w = 240;
+    const int docH = 600;
+    const int viewH = 200;
+    const auto doc = MakeTexturedDoc(w, docH);
+
+    ImageStitcher stitcher;
+    EXPECT(stitcher.Begin(w, viewH, SliceDocFrame(doc, w, 0, viewH)));
+    EXPECT(stitcher.CurrentTotalHeight() == viewH);
+
+    const int offsets[] = {75, 180, 290, 400};
+    int prevOff = 0;
+    for (int off : offsets) {
+        const StitchResult r = stitcher.AppendFrame(SliceDocFrame(doc, w, off, viewH));
+        EXPECT(r.status == StitchStatus::Appended);
+        EXPECT(r.addedRows == (off - prevOff));
+        prevOff = off;
+    }
+    EXPECT(stitcher.CurrentTotalHeight() == docH);
+
+    // Reaching bottom: identical frame returns NoChange
+    const StitchResult sameRes = stitcher.AppendFrame(SliceDocFrame(doc, w, 400, viewH));
+    EXPECT(sameRes.status == StitchStatus::NoChange);
+    EXPECT(stitcher.CurrentTotalHeight() == docH);
+
+    RenderedSelection stitched{};
+    EXPECT(stitcher.BuildFinalImage(stitched));
+    EXPECT(stitched.width == w && stitched.height == docH);
+    EXPECT(std::memcmp(stitched.pixels.data(), doc.data(), doc.size()) == 0);
+
+    // Verify in-memory PNG encoding on stitched long image
+    std::vector<uint8_t> png;
+    EXPECT(ImageExporter::EncodeToPngBytes(stitched, png));
+    EXPECT(png.size() > 100 && png[0] == 0x89 && png[1] == 'P');
+
+    // 2. Sticky top header (36px) + sticky bottom footer (28px) + moving right scrollbar thumb (14px)
+    const int sw = 260;
+    const int sViewH = 240;
+    const int topH = 36;
+    const int botH = 28;
+    const int bodyViewH = sViewH - topH - botH; // 176
+    const auto bodyDoc = MakeTexturedDoc(sw, 450);
+
+    auto makeStickyFrame = [&](int bodyOffset, int thumbY) {
+        std::vector<uint8_t> f(static_cast<size_t>(sw) * 4 * sViewH, 0);
+        // Constant top sticky navbar
+        for (int y = 0; y < topH; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * sw + x) * 4;
+                f[o + 0] = 60; f[o + 1] = 50; f[o + 2] = 40; f[o + 3] = 255;
+            }
+        }
+        // Scrolling middle body
+        const size_t stride = static_cast<size_t>(sw) * 4;
+        std::memcpy(
+            f.data() + static_cast<size_t>(topH) * stride,
+            bodyDoc.data() + static_cast<size_t>(bodyOffset) * stride,
+            static_cast<size_t>(bodyViewH) * stride);
+        // Constant bottom sticky footer
+        for (int y = sViewH - botH; y < sViewH; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * sw + x) * 4;
+                f[o + 0] = 30; f[o + 1] = 80; f[o + 2] = 30; f[o + 3] = 255;
+            }
+        }
+        // Moving scrollbar thumb on rightmost 14px (moves independently of body)
+        for (int y = topH; y < sViewH - botH; ++y) {
+            for (int x = sw - 14; x < sw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * sw + x) * 4;
+                const bool inThumb = (y >= thumbY && y < thumbY + 34);
+                const uint8_t v = inThumb ? 180 : 240;
+                f[o + 0] = v; f[o + 1] = v; f[o + 2] = v; f[o + 3] = 255;
+            }
+        }
+        return f;
+    };
+
+    ImageStitcher stickyStitcher;
+    EXPECT(stickyStitcher.Begin(sw, sViewH, makeStickyFrame(0, 44)));
+
+    const StitchResult sr1 = stickyStitcher.AppendFrame(makeStickyFrame(64, 88));
+    EXPECT(sr1.status == StitchStatus::Appended);
+    EXPECT(sr1.addedRows == 64);
+
+    const StitchResult sr2 = stickyStitcher.AppendFrame(makeStickyFrame(134, 130));
+    EXPECT(sr2.status == StitchStatus::Appended);
+    EXPECT(sr2.addedRows == 70);
+
+    // Expected total height: 36 (header once) + (176 + 64 + 70) body + 28 (footer once) = 374
+    EXPECT(stickyStitcher.CurrentTotalHeight() == topH + bodyViewH + 64 + 70 + botH);
+
+    RenderedSelection stickyOut{};
+    EXPECT(stickyStitcher.BuildFinalImage(stickyOut));
+    EXPECT(stickyOut.height == 374);
+    // Top row is sticky navbar (R=40, G=50, B=60)
+    EXPECT(stickyOut.pixels[0] == 60 && stickyOut.pixels[1] == 50 && stickyOut.pixels[2] == 40);
+    // Bottom row is sticky footer (R=30, G=80, B=30)
+    const size_t lastRowOff = static_cast<size_t>(stickyOut.height - 1) * stickyOut.stride;
+    EXPECT(stickyOut.pixels[lastRowOff + 0] == 30 && stickyOut.pixels[lastRowOff + 1] == 80 && stickyOut.pixels[lastRowOff + 2] == 30);
+
+    // 3. Overlap lost rejection (unrelated inverted frame should NOT corrupt stitched height)
+    std::vector<uint8_t> unrelated(static_cast<size_t>(sw) * 4 * sViewH, 15);
+    for (size_t i = 0; i < unrelated.size(); i += 4) unrelated[i + 3] = 255;
+    const StitchResult badRes = stickyStitcher.AppendFrame(unrelated);
+    EXPECT(badRes.status == StitchStatus::OverlapLost);
+    EXPECT(stickyStitcher.CurrentTotalHeight() == 374);
+
+    // 4. Gemini-style layout: static left sidebar (with bottom profile badge) + top titlebar
+    //    + right scrolling content + floating centered bottom input box with scrolling text peeking left/right!
+    const int gw = 440;
+    const int gViewH = 360;
+    const int sidebarW = 120;
+    const int titleH = 30;
+    const int cardTop = 275;
+    const int cardBot = 345;
+    const int cardLeft = 180;
+    const int cardRight = 380;
+    const auto gDoc = MakeTexturedDoc(gw, 800);
+
+    auto makeGeminiFrame = [&](int scrollY) {
+        std::vector<uint8_t> f(static_cast<size_t>(gw) * 4 * gViewH, 0);
+        const size_t stride = static_cast<size_t>(gw) * 4;
+        // Start with scrolling main content
+        std::memcpy(f.data(), gDoc.data() + static_cast<size_t>(scrollY) * stride, stride * gViewH);
+
+        // Static left sidebar (x < sidebarW), distinct bottom profile bar at y >= gViewH - 28
+        for (int y = 0; y < gViewH; ++y) {
+            for (int x = 0; x < sidebarW; ++x) {
+                const size_t o = (static_cast<size_t>(y) * gw + x) * 4;
+                if (y >= gViewH - 28) {
+                    // Bottom-left "yi tang" profile badge (distinctive bright blue-purple)
+                    f[o + 0] = 220; f[o + 1] = 80; f[o + 2] = 60; f[o + 3] = 255;
+                } else {
+                    const uint8_t stripe = ((y / 22) % 2 == 0) ? 245 : 230;
+                    f[o + 0] = stripe; f[o + 1] = stripe; f[o + 2] = stripe; f[o + 3] = 255;
+                }
+            }
+        }
+        // Static top titlebar (y < titleH)
+        for (int y = 0; y < titleH; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * gw + x) * 4;
+                f[o + 0] = 250; f[o + 1] = 250; f[o + 2] = 250; f[o + 3] = 255;
+            }
+        }
+        // Floating centered bottom input card ("问问 Gemini") — scrolling text STILL peeks at [120..180] and [380..440]!
+        for (int y = cardTop; y < cardBot; ++y) {
+            for (int x = cardLeft; x < cardRight; ++x) {
+                const size_t o = (static_cast<size_t>(y) * gw + x) * 4;
+                const bool isBorderOrText =
+                    (y <= cardTop + 2 || y >= cardBot - 3 ||
+                     (y >= cardTop + 14 && y <= cardTop + 22 && x >= cardLeft + 16 && x <= cardLeft + 110) ||
+                     (y >= cardBot - 22 && y <= cardBot - 14 && x >= cardLeft + 16 && x <= cardRight - 16));
+                if (isBorderOrText) {
+                    f[o + 0] = 40; f[o + 1] = 40; f[o + 2] = 40; f[o + 3] = 255;
+                } else {
+                    f[o + 0] = 255; f[o + 1] = 255; f[o + 2] = 255; f[o + 3] = 255;
+                }
+            }
+        }
+        return f;
+    };
+
+    ImageStitcher gStitcher;
+    EXPECT(gStitcher.Begin(gw, gViewH, makeGeminiFrame(0)));
+
+    const int gSteps[] = {75, 155, 225, 310};
+    int gPrev = 0;
+    for (int sy : gSteps) {
+        const StitchResult gr = gStitcher.AppendFrame(makeGeminiFrame(sy));
+        EXPECT(gr.status == StitchStatus::Appended);
+        EXPECT(gr.addedRows == (sy - gPrev));
+        gPrev = sy;
+    }
+
+    RenderedSelection gOut{};
+    EXPECT(gStitcher.BuildFinalImage(gOut));
+    EXPECT(gOut.height == gViewH + 310); // 670
+
+    // Verify Frame 0's floating card position (y = 310, x = 280) was COMPLETELY OVERWRITTEN by true scrolling content!
+    const size_t midCardOff = (static_cast<size_t>(310) * gw + 280) * 4;
+    EXPECT(gOut.pixels[midCardOff + 0] == gDoc[midCardOff + 0]);
+    EXPECT(gOut.pixels[midCardOff + 1] == gDoc[midCardOff + 1]);
+    EXPECT(gOut.pixels[midCardOff + 2] == gDoc[midCardOff + 2]);
+
+    // Verify floating card appears ONCE at the final bottom (y = 310 + cardTop + 18 = 603, x = 210 -> dark text row)
+    const size_t finalCardOff = (static_cast<size_t>(310 + cardTop + 18) * gw + 210) * 4;
+    EXPECT(gOut.pixels[finalCardOff + 0] == 40 && gOut.pixels[finalCardOff + 2] == 40);
+
+    // Verify bottom-left profile badge was NOT duplicated at Frame 0's bottom (y = 345, x = 40)
+    const size_t oldBadgeOff = (static_cast<size_t>(345) * gw + 40) * 4;
+    EXPECT(!(gOut.pixels[oldBadgeOff + 0] == 220 && gOut.pixels[oldBadgeOff + 1] == 80 && gOut.pixels[oldBadgeOff + 2] == 60));
+
+    // Verify bottom-left profile badge appears ONCE at the very bottom (y = gOut.height - 10, x = 40)
+    const size_t finalBadgeOff = (static_cast<size_t>(gOut.height - 10) * gw + 40) * 4;
+    EXPECT(gOut.pixels[finalBadgeOff + 0] == 220 && gOut.pixels[finalBadgeOff + 1] == 80 && gOut.pixels[finalBadgeOff + 2] == 60);
+}
+
 } // namespace
 
 int main() {
@@ -250,6 +476,7 @@ int main() {
     TestAnnotationManagerSecondaryEditAndUndoRedo();
     TestArrowGeometryAndImageExport();
     TestOcrTextNormalizer();
+    TestScrollStitcherBasicAndSticky();
 
     if (SUCCEEDED(hr)) {
         CoUninitialize();

@@ -16,12 +16,17 @@ namespace justsnip {
 class CaptureOverlay {
 public:
     using OnClosedCallback = std::function<void()>;
+    using OnScrollCaptureCallback = std::function<void(const RECT& captureScreenRect)>;
 
     CaptureOverlay();
     ~CaptureOverlay();
 
     // Captures the virtual desktop & window snapshot first, then displays the full-screen overlay.
-    bool StartCapture(HINSTANCE hInstance, HWND ownerWindow, OnClosedCallback onClosed);
+    bool StartCapture(
+        HINSTANCE hInstance,
+        HWND ownerWindow,
+        OnClosedCallback onClosed,
+        OnScrollCaptureCallback onScrollCapture = nullptr);
     void CancelAndClose();
     bool IsActive() const { return hwnd_ != nullptr; }
 
@@ -73,6 +78,7 @@ private:
     void ToggleTool(ToolType tool);
     void CompleteToClipboard();
     void CompleteToSaveAs();
+    void StartScrollCapture();
     void RunOcrOnSelection();
 
     // Pure Direct2D/DirectWrite transparent inline text editing + native IME
@@ -96,6 +102,7 @@ private:
     HWND ownerWindow_ = nullptr;
     HWND hwnd_ = nullptr;
     OnClosedCallback onClosed_;
+    OnScrollCaptureCallback onScrollCapture_;
 
     CapturedFrame frame_;
     WindowDetector windowDetector_;
