@@ -1,0 +1,24 @@
+# Build outputs & packaged binaries (distributed via GitHub Releases)
+build/
+dist/
+out/
+cmake-build-*/
+
+# Visual Studio / MSVC artifacts
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.res
+*.idb
+*.log
+*.tlog
+
+# OS / Editor clutter
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/

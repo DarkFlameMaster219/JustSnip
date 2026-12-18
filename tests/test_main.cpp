@@ -1,0 +1,264 @@
+#include "annotation/AnnotationManager.h"
+#include "annotation/AnnotationRenderer.h"
+#include "capture/ScreenCapture.h"
+#include "capture/WindowDetector.h"
+#include "export/ImageExporter.h"
+#include "ocr/OcrTextNormalizer.h"
+
+#include <d2d1.h>
+#include <objbase.h>
+#include <wrl/client.h>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+using namespace justsnip;
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] Line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define EXPECT(cond) Check((cond), #cond, __LINE__)
+
+void TestWindowDetector() {
+    WindowDetector det;
+    DetectedWindow frontWin{};
+    frontWin.visualBounds = RECT{100, 100, 500, 400};
+    frontWin.childRegions.push_back(RECT{140, 160, 300, 320});
+
+    DetectedWindow backWin{};
+    backWin.visualBounds = RECT{50, 50, 700, 600};
+    backWin.childRegions.push_back(RECT{180, 180, 450, 450});
+
+    std::vector<RECT> monitors = {RECT{0, 0, 1920, 1080}};
+    det.SetSnapshotForTesting({frontWin, backWin}, monitors, 1920, 1080);
+
+    // Inside frontWin child region -> selects frontWin child, NOT backWin
+    RECT r1 = det.HitTest(200, 220, true);
+    EXPECT(r1.left == 140 && r1.top == 160 && r1.right == 300 && r1.bottom == 320);
+
+    // Near frontWin titlebar (top < 28px) -> selects entire frontWin
+    RECT r2 = det.HitTest(200, 112, true);
+    EXPECT(r2.left == 100 && r2.top == 100 && r2.right == 500 && r2.bottom == 400);
+
+    // Prefer top-level mode (preferChildRegion = false) -> selects entire frontWin
+    RECT r3 = det.HitTest(200, 220, false);
+    EXPECT(r3.left == 100 && r3.top == 100 && r3.right == 500 && r3.bottom == 400);
+
+    // Outside frontWin, inside backWin
+    RECT r4 = det.HitTest(600, 500, true);
+    EXPECT(r4.left == 50 && r4.top == 50 && r4.right == 700 && r4.bottom == 600);
+
+    // Empty desktop -> falls back to monitor rect
+    RECT r5 = det.HitTest(1500, 900, true);
+    EXPECT(r5.left == 0 && r5.top == 0 && r5.right == 1920 && r5.bottom == 1080);
+}
+
+void TestMosaicAndPixelSampling() {
+    CapturedFrame frame{};
+    frame.width = 16;
+    frame.height = 16;
+    frame.stride = 16 * 4;
+    frame.pixels.resize(16 * 16 * 4, 0);
+
+    // Fill top-left 8x8 quadrant with alternating red (200,0,0) & blue (0,0,200) -> avg (100,0,100)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const size_t idx = (y * 16 + x) * 4;
+            if ((x + y) % 2 == 0) {
+                frame.pixels[idx + 0] = 0;   // B
+                frame.pixels[idx + 1] = 0;   // G
+                frame.pixels[idx + 2] = 200; // R
+                frame.pixels[idx + 3] = 255; // A
+            } else {
+                frame.pixels[idx + 0] = 200; // B
+                frame.pixels[idx + 1] = 0;   // G
+                frame.pixels[idx + 2] = 0;   // R
+                frame.pixels[idx + 3] = 255; // A
+            }
+        }
+    }
+
+    const PixelRgb p0 = frame.SamplePixel(0, 0);
+    EXPECT(p0.r == 200 && p0.g == 0 && p0.b == 0);
+    const PixelRgb pClamp = frame.SamplePixel(-10, 999);
+    EXPECT(pClamp.r == 0 || pClamp.r == 200);
+
+    frame.EnsureMosaic(8);
+    EXPECT(frame.mosaicPixels.size() == frame.pixels.size());
+    EXPECT(frame.mosaicPixels[0] == 100); // avg B
+    EXPECT(frame.mosaicPixels[1] == 0);   // avg G
+    EXPECT(frame.mosaicPixels[2] == 100); // avg R
+    EXPECT(frame.mosaicPixels[3] == 255); // opaque A
+}
+
+void TestAnnotationManagerSecondaryEditAndUndoRedo() {
+    AnnotationManager mgr;
+
+    Annotation rect{};
+    rect.kind = AnnotationKind::Rect;
+    rect.bounds = D2D1::RectF(100.0f, 100.0f, 200.0f, 180.0f);
+    rect.strokeWidth = 4.5f;
+    const uint32_t rectId = mgr.AddAnnotation(rect);
+
+    Annotation arrow{};
+    arrow.kind = AnnotationKind::Arrow;
+    arrow.startPt = D2D1::Point2F(300.0f, 300.0f);
+    arrow.endPt = D2D1::Point2F(420.0f, 360.0f);
+    arrow.strokeWidth = 4.5f;
+    const uint32_t arrowId = mgr.AddAnnotation(arrow);
+
+    Annotation mosaic{};
+    mosaic.kind = AnnotationKind::Mosaic;
+    mosaic.points = {D2D1::Point2F(100.0f, 100.0f), D2D1::Point2F(200.0f, 100.0f)};
+    mgr.AddAnnotation(mosaic);
+
+    EXPECT(mgr.Items().size() == 3);
+    EXPECT(mgr.CanUndo());
+
+    // Hit test rect edge (mosaic should NOT intercept hit test)
+    const HitResult hRect = mgr.HitTest(D2D1::Point2F(150.0f, 100.0f));
+    EXPECT(hRect.annotationId == rectId && hRect.handle == EditHandle::MoveBody);
+
+    // Select rect & hit test its SE resize handle
+    mgr.Select(rectId);
+    const HitResult hSe = mgr.HitTest(D2D1::Point2F(200.0f, 180.0f));
+    EXPECT(hSe.annotationId == rectId && hSe.handle == EditHandle::ResizeSE);
+
+    // Interactive resize SE by (+50, +20)
+    mgr.BeginInteractiveEdit(rectId);
+    mgr.ApplyInteractiveDrag(EditHandle::ResizeSE, 50.0f, 20.0f, false);
+    mgr.EndInteractiveEdit(true);
+
+    const Annotation* editedRect = mgr.FindById(rectId);
+    EXPECT(editedRect != nullptr);
+    EXPECT(std::fabs(editedRect->bounds.right - 250.0f) < 0.01f);
+    EXPECT(std::fabs(editedRect->bounds.bottom - 200.0f) < 0.01f);
+
+    // Select arrow & drag its End handle
+    mgr.Select(arrowId);
+    const HitResult hArrowEnd = mgr.HitTest(D2D1::Point2F(420.0f, 360.0f));
+    EXPECT(hArrowEnd.annotationId == arrowId && hArrowEnd.handle == EditHandle::ArrowEnd);
+
+    mgr.BeginInteractiveEdit(arrowId);
+    mgr.ApplyInteractiveDrag(EditHandle::ArrowEnd, 30.0f, -10.0f, false);
+    mgr.EndInteractiveEdit(true);
+    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 450.0f) < 0.01f);
+    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.y - 350.0f) < 0.01f);
+
+    // Live color change & delete selected arrow
+    EXPECT(mgr.UpdateSelectedColor(ColorFromHex(0x07C160)));
+    EXPECT(mgr.DeleteSelected());
+    EXPECT(mgr.FindById(arrowId) == nullptr);
+    EXPECT(mgr.Items().size() == 2);
+
+    // Undo delete -> arrow comes back
+    EXPECT(mgr.Undo());
+    EXPECT(mgr.FindById(arrowId) != nullptr);
+    EXPECT(mgr.Items().size() == 3);
+
+    // Undo color change -> undo arrow drag -> arrow end returns to (420, 360)
+    EXPECT(mgr.Undo());
+    EXPECT(mgr.Undo());
+    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 420.0f) < 0.01f);
+
+    // Redo brings arrow drag back
+    EXPECT(mgr.Redo());
+    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 450.0f) < 0.01f);
+}
+
+void TestArrowGeometryAndImageExport() {
+    ComPtr<ID2D1Factory> factory;
+    EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
+
+    ComPtr<ID2D1PathGeometry> geo;
+    EXPECT(AnnotationRenderer::BuildWeChatArrowGeometry(
+        factory.Get(), D2D1::Point2F(10.0f, 10.0f), D2D1::Point2F(110.0f, 60.0f), 4.5f, &geo));
+    EXPECT(geo != nullptr);
+
+    ComPtr<ID2D1PathGeometry> degGeo;
+    EXPECT(!AnnotationRenderer::BuildWeChatArrowGeometry(
+        factory.Get(), D2D1::Point2F(10.0f, 10.0f), D2D1::Point2F(11.0f, 10.0f), 4.5f, &degGeo));
+
+    // Create a pure black 120x80 frame and draw a red filled arrow inside selection [10..110, 10..70]
+    CapturedFrame frame{};
+    frame.width = 120;
+    frame.height = 80;
+    frame.stride = 120 * 4;
+    frame.pixels.resize(120 * 80 * 4, 0);
+    for (size_t i = 0; i < frame.pixels.size(); i += 4) {
+        frame.pixels[i + 3] = 255;
+    }
+
+    Annotation arrow{};
+    arrow.kind = AnnotationKind::Arrow;
+    arrow.color = ColorFromHex(0xFA5151);
+    arrow.strokeWidth = 6.0f;
+    arrow.startPt = D2D1::Point2F(20.0f, 40.0f);
+    arrow.endPt = D2D1::Point2F(95.0f, 40.0f);
+
+    RenderedSelection out{};
+    EXPECT(ImageExporter::RenderSelection(frame, {arrow}, RECT{10, 10, 110, 70}, out));
+    EXPECT(out.IsValid());
+    EXPECT(out.width == 100 && out.height == 60);
+
+    // Check pixel along the arrow shaft (overlay x=70, y=40 -> cropped x=60, y=30) has bright red!
+    const size_t idx = (30 * out.width + 60) * 4;
+    EXPECT(out.pixels[idx + 2] > 200); // Red channel painted by offscreen Direct2D!
+    EXPECT(out.pixels[idx + 3] == 255);
+
+    // In-memory PNG encoding check
+    std::vector<uint8_t> png;
+    EXPECT(ImageExporter::EncodeToPngBytes(out, png));
+    EXPECT(png.size() > 64);
+    EXPECT(png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+
+    // Bottom-up CF_DIB payload check
+    std::vector<uint8_t> dib;
+    EXPECT(ImageExporter::BuildDibBytes(out, dib));
+    EXPECT(dib.size() == sizeof(BITMAPINFOHEADER) + static_cast<size_t>(out.stride) * out.height);
+    BITMAPINFOHEADER bih{};
+    std::memcpy(&bih, dib.data(), sizeof(bih));
+    EXPECT(bih.biWidth == 100 && bih.biHeight == 60 && bih.biBitCount == 32 && bih.biCompression == BI_RGB);
+}
+
+void TestOcrTextNormalizer() {
+    EXPECT(OcrTextNormalizer::NormalizeLine(L"微 信 截 图 工 具") == L"微信截图工具");
+    EXPECT(OcrTextNormalizer::NormalizeLine(L"Hello World 2026") == L"Hello World 2026");
+    EXPECT(OcrTextNormalizer::NormalizeLine(L"  支 持 JustSnip 截 图 ， 超 轻 量 。 ") == L"支持 JustSnip 截图，超轻量。");
+
+    const std::wstring joined = OcrTextNormalizer::JoinLines({L"第 一 行", L"   ", L"Second Line"});
+    EXPECT(joined == L"第一行\r\nSecond Line");
+}
+
+} // namespace
+
+int main() {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    TestWindowDetector();
+    TestMosaicAndPixelSampling();
+    TestAnnotationManagerSecondaryEditAndUndoRedo();
+    TestArrowGeometryAndImageExport();
+    TestOcrTextNormalizer();
+
+    if (SUCCEEDED(hr)) {
+        CoUninitialize();
+    }
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] All JustSnip unit tests passed!\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] " << g_failures << " assertion(s) failed.\n";
+    return 1;
+}

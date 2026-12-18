@@ -1,0 +1,6 @@
+#include <windows.h>
+#include "../src/resource.h"
+
+IDI_APP_ICON ICON "justsnip.ico"
+
+1 RT_MANIFEST "app.manifest"
