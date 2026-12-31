@@ -29,7 +29,6 @@ enum class AnnotationKind {
 
 enum class EditHandle {
     None = 0,
-    MoveBody,
     ResizeNW,
     ResizeN,
     ResizeNE,
@@ -37,9 +36,7 @@ enum class EditHandle {
     ResizeSE,
     ResizeS,
     ResizeSW,
-    ResizeW,
-    ArrowStart,
-    ArrowEnd
+    ResizeW
 };
 
 struct PaletteColor {

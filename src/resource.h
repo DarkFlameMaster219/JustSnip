@@ -21,3 +21,12 @@
 #define IDC_OCR_COPY            4003
 #define IDC_OCR_CLOSE           4004
 #define IDC_OCR_STATUS          4005
+
+// QR Code Result Dialog Controls
+#define IDD_QR_DIALOG           5001
+#define IDC_QR_COMBO            5002
+#define IDC_QR_EDIT             5003
+#define IDC_QR_OPEN_URL         5004
+#define IDC_QR_COPY             5005
+#define IDC_QR_CLOSE            5006
+#define IDC_QR_STATUS           5007

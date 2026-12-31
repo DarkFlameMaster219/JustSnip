@@ -151,6 +151,38 @@ void DrawButtonIcon(
             rt->DrawLine(D2D1::Point2F(cx - 4.0f * s, cy + 2.0f * s), D2D1::Point2F(cx + 2.5f * s, cy + 2.0f * s), brush.Get(), 1.5f * s);
             break;
         }
+        case ToolbarAction::QrScan: {
+            // Crisp minimalist QR code icon: 3 finder squares + inner dots + data modules
+            const float f = 5.4f * s;
+            const float gap = 1.4f * s;
+            const float tlX = cx - f - gap * 0.5f;
+            const float tlY = cy - f - gap * 0.5f;
+            const float trX = cx + gap * 0.5f;
+            const float trY = tlY;
+            const float blX = tlX;
+            const float blY = cy + gap * 0.5f;
+            const float qStroke = 1.35f * s;
+            const float dot = 2.0f * s;
+
+            auto drawFinder = [&](float x, float y) {
+                rt->DrawRectangle(D2D1::RectF(x, y, x + f, y + f), brush.Get(), qStroke);
+                const float dx = x + (f - dot) * 0.5f;
+                const float dy = y + (f - dot) * 0.5f;
+                rt->FillRectangle(D2D1::RectF(dx, dy, dx + dot, dy + dot), brush.Get());
+            };
+            drawFinder(tlX, tlY);
+            drawFinder(trX, trY);
+            drawFinder(blX, blY);
+
+            // Bottom-right data modules (2x2 pattern with top-right & bottom-left dark + corner)
+            const float brX = trX;
+            const float brY = blY;
+            const float cell = 2.1f * s;
+            rt->FillRectangle(D2D1::RectF(brX, brY, brX + cell, brY + cell), brush.Get());
+            rt->FillRectangle(D2D1::RectF(brX + f - cell, brY + f - cell, brX + f, brY + f), brush.Get());
+            rt->FillRectangle(D2D1::RectF(brX + f - cell, brY, brX + f, brY + cell), brush.Get());
+            break;
+        }
         case ToolbarAction::Undo: {
             ComPtr<ID2D1PathGeometry> geo;
             if (SUCCEEDED(factory->CreatePathGeometry(&geo))) {
@@ -282,6 +314,7 @@ void ToolbarView::Layout(
         {ToolbarAction::None, nullptr, true},
         {ToolbarAction::ScrollCapture, L"截长图 (滚动截图)", false},
         {ToolbarAction::Ocr, L"提取文字 (OCR)", false},
+        {ToolbarAction::QrScan, L"识别二维码 (Q)", false},
         {ToolbarAction::Undo, L"撤销 (Ctrl+Z)", false},
         {ToolbarAction::SaveAs, L"另存为 (Ctrl+S)", false},
         {ToolbarAction::None, nullptr, true},
@@ -438,6 +471,7 @@ void ToolbarView::Render(
     int activeColorIndex,
     bool canUndo,
     bool ocrBusy,
+    bool qrBusy,
     float uiScale) const {
     if (!rt || !d2dFactory) return;
 
@@ -486,7 +520,8 @@ void ToolbarView::Render(
         const bool isHover = (hoveredAction_ == b.action);
         const bool isActive = IsActionActive(b.action, activeTool);
         const bool isDisabled = (b.action == ToolbarAction::Undo && !canUndo) ||
-                                (b.action == ToolbarAction::Ocr && ocrBusy);
+                                (b.action == ToolbarAction::Ocr && ocrBusy) ||
+                                (b.action == ToolbarAction::QrScan && qrBusy);
 
         if (isHover) {
             hoveredSlot = &b;

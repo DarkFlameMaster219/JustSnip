@@ -3,9 +3,12 @@
 #include "export/ImageExporter.h"
 #include "ocr/NativeOcr.h"
 #include "ocr/OcrResultDialog.h"
+#include "qr/QrDecoder.h"
+#include "qr/QrResultDialog.h"
 
 #include <commctrl.h>
 #include <imm.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -24,11 +27,16 @@ constexpr wchar_t kOverlayClassName[] = L"JustSnip_CaptureOverlay_WndClass";
 constexpr UINT_PTR kToastTimerId = 1001;
 constexpr UINT_PTR kCaretTimerId = 1002;
 constexpr UINT WM_JUSTSNIP_OCR_DONE = WM_APP + 51;
+constexpr UINT WM_JUSTSNIP_QR_DONE = WM_APP + 52;
 
 struct OcrAsyncPayload {
     bool success = false;
     std::wstring text;
     std::wstring error;
+};
+
+struct QrAsyncPayload {
+    std::vector<QrCodeItem> items;
 };
 
 HCURSOR CursorForHandle(EditHandle h) {
@@ -45,11 +53,6 @@ HCURSOR CursorForHandle(EditHandle h) {
         case EditHandle::ResizeE:
         case EditHandle::ResizeW:
             return LoadCursorW(nullptr, IDC_SIZEWE);
-        case EditHandle::ArrowStart:
-        case EditHandle::ArrowEnd:
-            return LoadCursorW(nullptr, IDC_HAND);
-        case EditHandle::MoveBody:
-            return LoadCursorW(nullptr, IDC_SIZEALL);
         default:
             return LoadCursorW(nullptr, IDC_ARROW);
     }
@@ -78,6 +81,7 @@ bool CaptureOverlay::StartCapture(
     onScrollCapture_ = std::move(onScrollCapture);
     closing_ = false;
     ocrBusy_ = false;
+    qrBusy_ = false;
     toastVisible_ = false;
     toastMessage_.clear();
 
@@ -296,12 +300,8 @@ void CaptureOverlay::UpdateToolbarLayout() {
     const RECT monRect = frame_.FindMonitorRectAt(static_cast<int>(anchor.x), static_cast<int>(anchor.y));
     const float uiScale = GetUiScaleAt(anchor);
 
-    const Annotation* selAnn = annotations_.GetSelected();
-    const bool showSubBar = (activeTool_ != ToolType::None) || (selAnn != nullptr);
-    bool showColors = true;
-    if (activeTool_ == ToolType::Mosaic && (!selAnn || selAnn->kind == AnnotationKind::Mosaic)) {
-        showColors = false;
-    }
+    const bool showSubBar = (activeTool_ != ToolType::None);
+    const bool showColors = (activeTool_ != ToolType::Mosaic);
     toolbar_.Layout(selectionRect_, monRect, uiScale, showSubBar, showColors);
 }
 
@@ -514,6 +514,41 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
         }
+
+        case WM_JUSTSNIP_QR_DONE: {
+            qrBusy_ = false;
+            auto* payload = reinterpret_cast<QrAsyncPayload*>(lParam);
+            if (payload) {
+                std::vector<QrCodeItem> items = std::move(payload->items);
+                delete payload;
+
+                if (!items.empty()) {
+                    HINSTANCE inst = hInstance_;
+                    HWND owner = ownerWindow_;
+                    CancelAndClose();
+                    if (items.size() == 1 && items[0].isUrl) {
+                        const std::wstring& raw = items[0].text;
+                        const size_t first = raw.find_first_not_of(L" \t\r\n");
+                        const size_t last = raw.find_last_not_of(L" \t\r\n");
+                        const std::wstring url = (first == std::wstring::npos)
+                            ? L""
+                            : raw.substr(first, last - first + 1);
+                        if (QrDecoder::IsWebUrl(url)) {
+                            const HINSTANCE openRes = ShellExecuteW(
+                                nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            if (reinterpret_cast<INT_PTR>(openRes) > 32) {
+                                return 0;
+                            }
+                        }
+                    }
+                    QrResultDialog::Show(inst, owner, items);
+                } else {
+                    ShowToast(L"未在选区内识别到二维码", 2000);
+                    RenderFrame();
+                }
+            }
+            return 0;
+        }
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -546,19 +581,12 @@ void CaptureOverlay::UpdateCursor(D2D1_POINT_2F pt) {
 
     const float uiScale = GetUiScaleAt(pt);
 
-    if (mode_ == OverlayMode::ResizingSelection || mode_ == OverlayMode::EditingAnnotation) {
+    if (mode_ == OverlayMode::ResizingSelection) {
         SetCursor(CursorForHandle(activeDragHandle_));
         return;
     }
     if (mode_ == OverlayMode::MovingSelection) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-        return;
-    }
-
-    // Check existing annotation handles / bodies for secondary editing
-    const HitResult annHit = annotations_.HitTest(pt, 8.0f * uiScale, 7.0f * uiScale);
-    if (annHit.Hit()) {
-        SetCursor(CursorForHandle(annHit.handle));
         return;
     }
 
@@ -659,22 +687,9 @@ void CaptureOverlay::OnLButtonDown(D2D1_POINT_2F pt) {
             ExecuteToolbarAction(hit.action);
         } else if (hit.sizeTier >= 0) {
             activeSizeTier_ = hit.sizeTier;
-            if (annotations_.UpdateSelectedSizeTier(activeSizeTier_)) {
-                // Re-measure text bounds if a text annotation changed font size
-                if (Annotation* sel = annotations_.FindById(annotations_.SelectedId())) {
-                    if (sel->kind == AnnotationKind::Text) {
-                        sel->bounds = AnnotationRenderer::MeasureTextBounds(
-                            dwriteFactory_.Get(),
-                            sel->text,
-                            sel->fontSize,
-                            D2D1::Point2F(sel->bounds.left, sel->bounds.top));
-                    }
-                }
-            }
             RenderFrame();
         } else if (hit.colorIndex >= 0) {
             activeColorIndex_ = hit.colorIndex;
-            annotations_.UpdateSelectedColor(ColorFromHex(kWeChatPalette[activeColorIndex_].hex));
             RenderFrame();
         }
         return;
@@ -682,39 +697,7 @@ void CaptureOverlay::OnLButtonDown(D2D1_POINT_2F pt) {
 
     const float uiScale = GetUiScaleAt(pt);
 
-    // 2. Check existing annotations (handles first, then bodies) for secondary editing!
-    const HitResult annHit = annotations_.HitTest(pt, 8.0f * uiScale, 7.0f * uiScale);
-    if (annHit.Hit()) {
-        annotations_.BeginInteractiveEdit(annHit.annotationId);
-        // Sync sub-bar swatch/size highlight to the selected annotation
-        if (const Annotation* sel = annotations_.GetSelected()) {
-            activeSizeTier_ = sel->sizeTier;
-            for (int i = 0; i < static_cast<int>(kWeChatPalette.size()); ++i) {
-                const D2D1_COLOR_F c = ColorFromHex(kWeChatPalette[i].hex);
-                if (std::fabs(c.r - sel->color.r) < 0.02f &&
-                    std::fabs(c.g - sel->color.g) < 0.02f &&
-                    std::fabs(c.b - sel->color.b) < 0.02f) {
-                    activeColorIndex_ = i;
-                    break;
-                }
-            }
-        }
-        activeDragHandle_ = annHit.handle;
-        dragStartPt_ = pt;
-        mode_ = OverlayMode::EditingAnnotation;
-        UpdateToolbarLayout();
-        SetCapture(hwnd_);
-        RenderFrame();
-        return;
-    }
-
-    // Clicked away from any existing annotation -> clear annotation selection
-    if (annotations_.SelectedId() != 0) {
-        annotations_.ClearSelection();
-        UpdateToolbarLayout();
-    }
-
-    // 3. Check the 8 selection crop resize handles
+    // 2. Check the 8 selection crop resize handles
     const EditHandle selHandle = HitTestSelectionHandles(pt, uiScale);
     if (selHandle != EditHandle::None) {
         activeDragHandle_ = selHandle;
@@ -725,7 +708,7 @@ void CaptureOverlay::OnLButtonDown(D2D1_POINT_2F pt) {
         return;
     }
 
-    // 4. Inside selection: draw active tool OR move selection
+    // 3. Inside selection: draw active tool OR move selection
     const bool insideSel = pt.x >= selectionRect_.left && pt.x <= selectionRect_.right &&
                            pt.y >= selectionRect_.top && pt.y <= selectionRect_.bottom;
     if (!insideSel) {
@@ -742,7 +725,7 @@ void CaptureOverlay::OnLButtonDown(D2D1_POINT_2F pt) {
     }
 
     if (activeTool_ == ToolType::Text) {
-        BeginTextEdit(pt, 0);
+        BeginTextEdit(pt);
         return;
     }
 
@@ -891,17 +874,6 @@ void CaptureOverlay::OnMouseMove(D2D1_POINT_2F pt) {
             break;
         }
 
-        case OverlayMode::EditingAnnotation: {
-            const bool keepAspect = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            annotations_.ApplyInteractiveDrag(
-                activeDragHandle_,
-                pt.x - dragStartPt_.x,
-                pt.y - dragStartPt_.y,
-                keepAspect);
-            RenderFrame();
-            break;
-        }
-
         case OverlayMode::Selected: {
             toolbar_.UpdateHover(pt);
             UpdateCursor(pt);
@@ -983,14 +955,6 @@ void CaptureOverlay::OnLButtonUp(D2D1_POINT_2F pt) {
             break;
         }
 
-        case OverlayMode::EditingAnnotation: {
-            annotations_.EndInteractiveEdit(true);
-            activeDragHandle_ = EditHandle::None;
-            mode_ = OverlayMode::Selected;
-            RenderFrame();
-            break;
-        }
-
         default:
             break;
     }
@@ -1000,17 +964,6 @@ void CaptureOverlay::OnLButtonDblClk(D2D1_POINT_2F pt) {
     if (mode_ != OverlayMode::Selected) return;
     if (isEditingText_) return;
     if (toolbar_.HitTestBounds(pt)) return;
-
-    const float uiScale = GetUiScaleAt(pt);
-    const HitResult hit = annotations_.HitTest(pt, 8.0f * uiScale, 7.0f * uiScale);
-    if (hit.Hit()) {
-        if (const Annotation* ann = annotations_.FindById(hit.annotationId)) {
-            if (ann->kind == AnnotationKind::Text) {
-                BeginTextEdit(D2D1::Point2F(ann->bounds.left, ann->bounds.top), ann->id);
-                return;
-            }
-        }
-    }
 
     const bool insideSel = pt.x >= selectionRect_.left && pt.x <= selectionRect_.right &&
                            pt.y >= selectionRect_.top && pt.y <= selectionRect_.bottom;
@@ -1081,16 +1034,12 @@ void CaptureOverlay::OnKeyDown(WPARAM vk) {
         StartScrollCapture();
         return;
     }
-    if (ctrl && vk == 'C' && mode_ == OverlayMode::Selected) {
-        CompleteToClipboard();
+    if (!ctrl && vk == 'Q' && mode_ == OverlayMode::Selected) {
+        RunQrScanOnSelection();
         return;
     }
-
-    if ((vk == VK_DELETE || vk == VK_BACK) && mode_ == OverlayMode::Selected) {
-        if (annotations_.DeleteSelected()) {
-            UpdateToolbarLayout();
-            RenderFrame();
-        }
+    if (ctrl && vk == 'C' && mode_ == OverlayMode::Selected) {
+        CompleteToClipboard();
         return;
     }
 
@@ -1125,18 +1074,12 @@ void CaptureOverlay::OnKeyDown(WPARAM vk) {
             GetCursorPos(&p);
             SetCursorPos(p.x + static_cast<int>(dx), p.y + static_cast<int>(dy));
         } else if (mode_ == OverlayMode::Selected) {
-            if (annotations_.SelectedId() != 0) {
-                annotations_.BeginInteractiveEdit(annotations_.SelectedId());
-                annotations_.ApplyInteractiveDrag(EditHandle::MoveBody, dx, dy, false);
-                annotations_.EndInteractiveEdit(true);
-            } else {
-                const float w = selectionRect_.right - selectionRect_.left;
-                const float h = selectionRect_.bottom - selectionRect_.top;
-                const float nl = std::clamp(selectionRect_.left + dx, 0.0f, static_cast<float>(frame_.width) - w);
-                const float nt = std::clamp(selectionRect_.top + dy, 0.0f, static_cast<float>(frame_.height) - h);
-                selectionRect_ = D2D1::RectF(nl, nt, nl + w, nt + h);
-                UpdateToolbarLayout();
-            }
+            const float w = selectionRect_.right - selectionRect_.left;
+            const float h = selectionRect_.bottom - selectionRect_.top;
+            const float nl = std::clamp(selectionRect_.left + dx, 0.0f, static_cast<float>(frame_.width) - w);
+            const float nt = std::clamp(selectionRect_.top + dy, 0.0f, static_cast<float>(frame_.height) - h);
+            selectionRect_ = D2D1::RectF(nl, nt, nl + w, nt + h);
+            UpdateToolbarLayout();
             RenderFrame();
         }
     }
@@ -1147,7 +1090,6 @@ void CaptureOverlay::ToggleTool(ToolType tool) {
         activeTool_ = ToolType::None;
     } else {
         activeTool_ = tool;
-        annotations_.ClearSelection();
         if (tool == ToolType::Mosaic) {
             EnsureMosaicBitmap();
         }
@@ -1166,6 +1108,7 @@ void CaptureOverlay::ExecuteToolbarAction(ToolbarAction action) {
         case ToolbarAction::ToolText:      ToggleTool(ToolType::Text); break;
         case ToolbarAction::ScrollCapture: StartScrollCapture(); break;
         case ToolbarAction::Ocr:           RunOcrOnSelection(); break;
+        case ToolbarAction::QrScan:        RunQrScanOnSelection(); break;
         case ToolbarAction::Undo:
             if (annotations_.Undo()) {
                 UpdateToolbarLayout();
@@ -1273,37 +1216,45 @@ void CaptureOverlay::RunOcrOnSelection() {
     }).detach();
 }
 
-void CaptureOverlay::BeginTextEdit(D2D1_POINT_2F pt, uint32_t existingAnnotationId) {
+void CaptureOverlay::RunQrScanOnSelection() {
+    if (qrBusy_) return;
     CommitTextEdit(true);
 
-    editingTextAnnotationId_ = existingAnnotationId;
+    const RECT selPx = GetSelectionPixelRect();
+    if (selPx.right <= selPx.left || selPx.bottom <= selPx.top) {
+        return;
+    }
+
+    // Crop raw underlying desktop pixels WITHOUT annotations so drawn shapes never break QR finder patterns
+    RenderedSelection rendered{};
+    if (!ImageExporter::RenderSelection(frame_, {}, selPx, rendered)) {
+        ShowToast(L"无法准备选区图像进行识别");
+        return;
+    }
+
+    qrBusy_ = true;
+    ShowToast(L"正在识别二维码...", 8000);
+    RenderFrame();
+
+    HWND targetHwnd = hwnd_;
+    std::thread([targetHwnd, img = std::move(rendered)]() {
+        auto* payload = new QrAsyncPayload{};
+        QrDecoder::DecodeBgra(img.pixels, img.width, img.height, payload->items);
+        if (!PostMessageW(targetHwnd, WM_JUSTSNIP_QR_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    }).detach();
+}
+
+void CaptureOverlay::BeginTextEdit(D2D1_POINT_2F pt) {
+    CommitTextEdit(true);
+
     textEditOrigin_ = pt;
     editingText_.clear();
     imeCompText_.clear();
     textEditColor_ = ColorFromHex(kWeChatPalette[activeColorIndex_].hex);
     textEditSizeTier_ = activeSizeTier_;
     textEditFontSize_ = FontSizeForTier(activeSizeTier_);
-
-    if (existingAnnotationId != 0) {
-        if (const Annotation* ann = annotations_.FindById(existingAnnotationId)) {
-            editingText_ = ann->text;
-            textEditColor_ = ann->color;
-            textEditSizeTier_ = ann->sizeTier;
-            textEditFontSize_ = ann->fontSize;
-            textEditOrigin_ = D2D1::Point2F(ann->bounds.left - 4.0f, ann->bounds.top - 2.0f);
-            // Sync toolbar indicators to existing text annotation
-            activeSizeTier_ = ann->sizeTier;
-            for (int i = 0; i < static_cast<int>(kWeChatPalette.size()); ++i) {
-                const D2D1_COLOR_F c = ColorFromHex(kWeChatPalette[i].hex);
-                if (std::fabs(c.r - ann->color.r) < 0.02f &&
-                    std::fabs(c.g - ann->color.g) < 0.02f &&
-                    std::fabs(c.b - ann->color.b) < 0.02f) {
-                    activeColorIndex_ = i;
-                    break;
-                }
-            }
-        }
-    }
 
     const float x = std::clamp(
         textEditOrigin_.x,
@@ -1357,25 +1308,9 @@ void CaptureOverlay::CommitTextEdit(bool save) {
 
     if (save) {
         const bool hasContent = finalText.find_first_not_of(L" \t\r\n") != std::wstring::npos;
-        const D2D1_POINT_2F committedOrigin{textEditOrigin_.x + 4.0f, textEditOrigin_.y + 2.0f};
-        const float maxW = std::max(120.0f, selectionRect_.right - committedOrigin.x - 6.0f);
-        if (editingTextAnnotationId_ != 0) {
-            if (hasContent) {
-                if (const Annotation* existing = annotations_.FindById(editingTextAnnotationId_)) {
-                    Annotation updated = *existing;
-                    updated.text = finalText;
-                    updated.color = textEditColor_;
-                    updated.sizeTier = textEditSizeTier_;
-                    updated.fontSize = textEditFontSize_;
-                    updated.bounds = AnnotationRenderer::MeasureTextBounds(
-                        dwriteFactory_.Get(), updated.text, updated.fontSize, committedOrigin, maxW);
-                    annotations_.ReplaceAnnotation(updated);
-                }
-            } else {
-                annotations_.Select(editingTextAnnotationId_);
-                annotations_.DeleteSelected();
-            }
-        } else if (hasContent) {
+        if (hasContent) {
+            const D2D1_POINT_2F committedOrigin{textEditOrigin_.x + 4.0f, textEditOrigin_.y + 2.0f};
+            const float maxW = std::max(120.0f, selectionRect_.right - committedOrigin.x - 6.0f);
             Annotation item{};
             item.kind = AnnotationKind::Text;
             item.color = textEditColor_;
@@ -1388,7 +1323,6 @@ void CaptureOverlay::CommitTextEdit(bool save) {
         }
     }
 
-    editingTextAnnotationId_ = 0;
     if (hwnd_ && !closing_) {
         RenderFrame();
     }
@@ -1983,28 +1917,9 @@ void CaptureOverlay::RenderFrame() {
     if (!isHoverPhase && selectionRect_.right > selectionRect_.left && selectionRect_.bottom > selectionRect_.top) {
         renderTarget_->PushAxisAlignedClip(selectionRect_, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        // Hide currently inline-edited text annotation to prevent double-rendering behind EDIT control
-        if (editingTextAnnotationId_ != 0) {
-            std::vector<Annotation> filtered;
-            filtered.reserve(annotations_.Items().size());
-            for (const auto& it : annotations_.Items()) {
-                if (it.id != editingTextAnnotationId_) {
-                    filtered.push_back(it);
-                }
-            }
-            AnnotationRenderer::DrawAnnotations(
-                renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(),
-                mosaicBrush_.Get(), filtered, hasDraftAnnotation_ ? &draftAnnotation_ : nullptr);
-        } else {
-            AnnotationRenderer::DrawAnnotations(
-                renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(),
-                mosaicBrush_.Get(), annotations_.Items(), hasDraftAnnotation_ ? &draftAnnotation_ : nullptr);
-        }
-
-        // Secondary editing selection handles
-        if (const Annotation* selAnn = annotations_.GetSelected()) {
-            AnnotationRenderer::DrawSelectionHandles(renderTarget_.Get(), d2dFactory_.Get(), *selAnn, uiScale);
-        }
+        AnnotationRenderer::DrawAnnotations(
+            renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(),
+            mosaicBrush_.Get(), annotations_.Items(), hasDraftAnnotation_ ? &draftAnnotation_ : nullptr);
 
         // Pure Direct2D transparent inline text editor (never white-boxed, never overwritten!)
         if (isEditingText_) {
@@ -2055,6 +1970,7 @@ void CaptureOverlay::RenderFrame() {
             activeColorIndex_,
             annotations_.CanUndo(),
             ocrBusy_,
+            qrBusy_,
             GetUiScaleAt(anchor));
     }
 

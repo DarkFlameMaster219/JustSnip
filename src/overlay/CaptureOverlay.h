@@ -38,8 +38,7 @@ private:
         Selected,
         MovingSelection,
         ResizingSelection,
-        DrawingAnnotation,
-        EditingAnnotation
+        DrawingAnnotation
     };
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -80,9 +79,10 @@ private:
     void CompleteToSaveAs();
     void StartScrollCapture();
     void RunOcrOnSelection();
+    void RunQrScanOnSelection();
 
     // Pure Direct2D/DirectWrite transparent inline text editing + native IME
-    void BeginTextEdit(D2D1_POINT_2F pt, uint32_t existingAnnotationId = 0);
+    void BeginTextEdit(D2D1_POINT_2F pt);
     void CommitTextEdit(bool save);
     void OnTextKeyDown(WPARAM vk);
     void OnTextChar(wchar_t ch);
@@ -147,14 +147,14 @@ private:
     D2D1_COLOR_F textEditColor_ = ColorFromHex(0xFA5151);
     int textEditSizeTier_ = 1;
     float textEditFontSize_ = 24.0f;
-    uint32_t editingTextAnnotationId_ = 0;
 
     // Toast notification state
     std::wstring toastMessage_;
     bool toastVisible_ = false;
 
-    // Async OCR state
+    // Async OCR / QR state
     bool ocrBusy_ = false;
+    bool qrBusy_ = false;
     bool closing_ = false;
 };
 

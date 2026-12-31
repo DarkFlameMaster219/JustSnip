@@ -18,6 +18,7 @@ enum class ToolbarAction {
     ToolText,
     ScrollCapture,
     Ocr,
+    QrScan,
     Undo,
     SaveAs,
     Cancel,
@@ -57,6 +58,7 @@ public:
         int activeColorIndex,
         bool canUndo,
         bool ocrBusy,
+        bool qrBusy,
         float uiScale) const;
 
     D2D1_RECT_F MainBarRect() const { return mainBarRect_; }

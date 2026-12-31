@@ -44,13 +44,6 @@ public:
         ID2D1BitmapBrush* mosaicBrush,
         const std::vector<Annotation>& items,
         const Annotation* activeDraft = nullptr);
-
-    // Draws interactive selection dashed outline & resize/endpoint handles (live overlay only)
-    static void DrawSelectionHandles(
-        ID2D1RenderTarget* rt,
-        ID2D1Factory* d2dFactory,
-        const Annotation& item,
-        float uiScale);
 };
 
 } // namespace justsnip

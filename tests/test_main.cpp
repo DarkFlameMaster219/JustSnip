@@ -4,6 +4,7 @@
 #include "capture/WindowDetector.h"
 #include "export/ImageExporter.h"
 #include "ocr/OcrTextNormalizer.h"
+#include "qr/QrDecoder.h"
 #include "scroll/ImageStitcher.h"
 
 #include <d2d1.h>
@@ -102,21 +103,29 @@ void TestMosaicAndPixelSampling() {
     EXPECT(frame.mosaicPixels[3] == 255); // opaque A
 }
 
-void TestAnnotationManagerSecondaryEditAndUndoRedo() {
+void TestAnnotationManagerUndoRedo() {
     AnnotationManager mgr;
 
     Annotation rect{};
     rect.kind = AnnotationKind::Rect;
-    rect.bounds = D2D1::RectF(100.0f, 100.0f, 200.0f, 180.0f);
+    rect.bounds = D2D1::RectF(200.0f, 180.0f, 100.0f, 100.0f); // Unnormalized
     rect.strokeWidth = 4.5f;
     const uint32_t rectId = mgr.AddAnnotation(rect);
+    EXPECT(rectId == 1);
+    EXPECT(mgr.Items().size() == 1);
+    EXPECT(std::fabs(mgr.Items()[0].bounds.left - 100.0f) < 0.01f);
+    EXPECT(std::fabs(mgr.Items()[0].bounds.right - 200.0f) < 0.01f);
+
+    const auto handles = AnnotationManager::GetRectHandles(mgr.Items()[0].bounds);
+    EXPECT(std::fabs(handles[0].x - 100.0f) < 0.01f && std::fabs(handles[0].y - 100.0f) < 0.01f); // NW
+    EXPECT(std::fabs(handles[4].x - 200.0f) < 0.01f && std::fabs(handles[4].y - 180.0f) < 0.01f); // SE
 
     Annotation arrow{};
     arrow.kind = AnnotationKind::Arrow;
     arrow.startPt = D2D1::Point2F(300.0f, 300.0f);
     arrow.endPt = D2D1::Point2F(420.0f, 360.0f);
     arrow.strokeWidth = 4.5f;
-    const uint32_t arrowId = mgr.AddAnnotation(arrow);
+    mgr.AddAnnotation(arrow);
 
     Annotation mosaic{};
     mosaic.kind = AnnotationKind::Mosaic;
@@ -125,56 +134,27 @@ void TestAnnotationManagerSecondaryEditAndUndoRedo() {
 
     EXPECT(mgr.Items().size() == 3);
     EXPECT(mgr.CanUndo());
+    EXPECT(!mgr.CanRedo());
 
-    // Hit test rect edge (mosaic should NOT intercept hit test)
-    const HitResult hRect = mgr.HitTest(D2D1::Point2F(150.0f, 100.0f));
-    EXPECT(hRect.annotationId == rectId && hRect.handle == EditHandle::MoveBody);
-
-    // Select rect & hit test its SE resize handle
-    mgr.Select(rectId);
-    const HitResult hSe = mgr.HitTest(D2D1::Point2F(200.0f, 180.0f));
-    EXPECT(hSe.annotationId == rectId && hSe.handle == EditHandle::ResizeSE);
-
-    // Interactive resize SE by (+50, +20)
-    mgr.BeginInteractiveEdit(rectId);
-    mgr.ApplyInteractiveDrag(EditHandle::ResizeSE, 50.0f, 20.0f, false);
-    mgr.EndInteractiveEdit(true);
-
-    const Annotation* editedRect = mgr.FindById(rectId);
-    EXPECT(editedRect != nullptr);
-    EXPECT(std::fabs(editedRect->bounds.right - 250.0f) < 0.01f);
-    EXPECT(std::fabs(editedRect->bounds.bottom - 200.0f) < 0.01f);
-
-    // Select arrow & drag its End handle
-    mgr.Select(arrowId);
-    const HitResult hArrowEnd = mgr.HitTest(D2D1::Point2F(420.0f, 360.0f));
-    EXPECT(hArrowEnd.annotationId == arrowId && hArrowEnd.handle == EditHandle::ArrowEnd);
-
-    mgr.BeginInteractiveEdit(arrowId);
-    mgr.ApplyInteractiveDrag(EditHandle::ArrowEnd, 30.0f, -10.0f, false);
-    mgr.EndInteractiveEdit(true);
-    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 450.0f) < 0.01f);
-    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.y - 350.0f) < 0.01f);
-
-    // Live color change & delete selected arrow
-    EXPECT(mgr.UpdateSelectedColor(ColorFromHex(0x07C160)));
-    EXPECT(mgr.DeleteSelected());
-    EXPECT(mgr.FindById(arrowId) == nullptr);
+    // Undo twice -> 1 item left
+    EXPECT(mgr.Undo());
     EXPECT(mgr.Items().size() == 2);
-
-    // Undo delete -> arrow comes back
+    EXPECT(mgr.CanRedo());
     EXPECT(mgr.Undo());
-    EXPECT(mgr.FindById(arrowId) != nullptr);
-    EXPECT(mgr.Items().size() == 3);
+    EXPECT(mgr.Items().size() == 1);
 
-    // Undo color change -> undo arrow drag -> arrow end returns to (420, 360)
-    EXPECT(mgr.Undo());
-    EXPECT(mgr.Undo());
-    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 420.0f) < 0.01f);
-
-    // Redo brings arrow drag back
+    // Redo restores arrow
     EXPECT(mgr.Redo());
-    EXPECT(std::fabs(mgr.FindById(arrowId)->endPt.x - 450.0f) < 0.01f);
+    EXPECT(mgr.Items().size() == 2);
+    EXPECT(mgr.Items().back().kind == AnnotationKind::Arrow);
+
+    // Adding a new annotation clears redo stack
+    Annotation text{};
+    text.kind = AnnotationKind::Text;
+    text.text = L"JustSnip";
+    mgr.AddAnnotation(text);
+    EXPECT(mgr.Items().size() == 3);
+    EXPECT(!mgr.CanRedo());
 }
 
 void TestArrowGeometryAndImageExport() {
@@ -466,6 +446,255 @@ void TestScrollStitcherBasicAndSticky() {
     EXPECT(gOut.pixels[finalBadgeOff + 0] == 220 && gOut.pixels[finalBadgeOff + 1] == 80 && gOut.pixels[finalBadgeOff + 2] == 60);
 }
 
+void DrawQrMatrix(
+    std::vector<uint8_t>& bgra,
+    int imgW,
+    int imgH,
+    const char* const* rows,
+    int matSize,
+    int dstX,
+    int dstY,
+    int modulePx,
+    uint8_t fgR, uint8_t fgG, uint8_t fgB,
+    uint8_t bgR, uint8_t bgG, uint8_t bgB,
+    bool mirrorX = false) {
+    for (int my = 0; my < matSize; ++my) {
+        for (int mx = 0; mx < matSize; ++mx) {
+            const int srcX = mirrorX ? (matSize - 1 - mx) : mx;
+            const bool dark = (rows[my][srcX] == '#');
+            const uint8_t r = dark ? fgR : bgR;
+            const uint8_t g = dark ? fgG : bgG;
+            const uint8_t b = dark ? fgB : bgB;
+            for (int dy = 0; dy < modulePx; ++dy) {
+                const int py = dstY + my * modulePx + dy;
+                if (py < 0 || py >= imgH) continue;
+                for (int dx = 0; dx < modulePx; ++dx) {
+                    const int px = dstX + mx * modulePx + dx;
+                    if (px < 0 || px >= imgW) continue;
+                    const size_t off = (static_cast<size_t>(py) * imgW + px) * 4;
+                    bgra[off + 0] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+std::vector<uint8_t> MakeSolidBgra(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4);
+    for (size_t i = 0; i < buf.size(); i += 4) {
+        buf[i + 0] = b;
+        buf[i + 1] = g;
+        buf[i + 2] = r;
+        buf[i + 3] = 255;
+    }
+    return buf;
+}
+
+void TestQrDecoder() {
+    static constexpr const char* kUrlQr[33] = {
+        "#######.#.##.#..##.##..#..#######",
+        "#.....#.#.####..#.#....##.#.....#",
+        "#.###.#...###....#.#....#.#.###.#",
+        "#.###.#.#.....#.#...#.#.#.#.###.#",
+        "#.###.#..####.#..#..#.#.#.#.###.#",
+        "#.....#...#..#...#.####...#.....#",
+        "#######.#.#.#.#.#.#.#.#.#.#######",
+        "........#####....#..#...#........",
+        "#.##.###..###.#.####.####.#..#.##",
+        ".#.##.....#...###.####.#..##.####",
+        "#######.#..#..#.##..#..#...###.##",
+        ".##..#..##..###...###.#..###.#...",
+        "#.##.##.###.#..#..#..#.###.#.#.#.",
+        "...#.#..#.#.#...#.#..#..##.#.#.#.",
+        "###..##..###...###...#..#.##..#..",
+        "...###.##..#....#..###.####.#.#..",
+        "##.#######.#.#.#.#######.##.#.#..",
+        "#.#.#...#..#.#.#.#.########.##.##",
+        ".####.#.#..#..####..#.#.##.##.##.",
+        "...#......#..##.#..#.#.####.#...#",
+        "##...####.###..#..#.#...#....##..",
+        "######....##.#.#..#..#...###..#.#",
+        "...#..###.....#.#.#..#.#.###.####",
+        ".##..#...##...#.#..#....#.#....##",
+        "#..##.###...##.#.#....#.######.##",
+        "........#..#...###.##...#...##.#.",
+        "#######.#.###.#....##.###.#.#....",
+        "#.....#.####.#.#....#####...#####",
+        "#.###.#..#.##.#..#.##..######.#.#",
+        "#.###.#.#.....#..#####.#...#...##",
+        "#.###.#.###........#..#...##.##..",
+        "#.....#..###.#.###.#..#.#.####..#",
+        "#######.#.#..######..#.#..#.###..",
+    };
+
+    static constexpr const char* kZhQr[29] = {
+        "#######....#..#..#.##.#######",
+        "#.....#.#.##.#......#.#.....#",
+        "#.###.#....#...#.#.#..#.###.#",
+        "#.###.#......#..#..#..#.###.#",
+        "#.###.#.#.##.#..#..#..#.###.#",
+        "#.....#..#.#..#####...#.....#",
+        "#######.#.#.#.#.#.#.#.#######",
+        ".........#..#..#...##........",
+        "#.#.#.#..#..#...##.##...#..#.",
+        "##.###..##..##.###.#..#....##",
+        "......##.####.####.#####.###.",
+        "..####.##.##.##.#.#..#.#.###.",
+        "#..##.#..#....######.###....#",
+        "...#.#.#..###.##.#.........##",
+        "###...##.#.#.#....###.#####..",
+        "######.........##..##.#..##..",
+        "#....##.#.###.....#.####.#.#.",
+        "...#...#..####.#.#..###...#.#",
+        "#..#..#.#..#..##..####...##..",
+        ".##.##.###.####.#.##.####.##.",
+        "#.#.#.#.#.#...####..#####..##",
+        "........###.#.#..#.##...#.###",
+        "#######..###.#.###.##.#.##.#.",
+        "#.....#..#..#..#...##...###..",
+        "#.###.#.##..#..####.######..#",
+        "#.###.#....#.#..####...#..###",
+        "#.###.#.##..####....#..##.#.#",
+        "#.....#..#....#...#.####.###.",
+        "#######.##..#..##.######..###",
+    };
+
+    const std::wstring kExpectedUrl = L"https://github.com/DarkFlameMaster219/JustSnip";
+    const std::wstring kExpectedZh = L"你好，JustSnip 二维码测试";
+
+    // 1. IsWebUrl safety checks
+    EXPECT(QrDecoder::IsWebUrl(L"https://example.com"));
+    EXPECT(QrDecoder::IsWebUrl(L"  HTTPS://github.com/DarkFlameMaster219/JustSnip  "));
+    EXPECT(QrDecoder::IsWebUrl(L"http://localhost:8080/test?a=1"));
+    EXPECT(!QrDecoder::IsWebUrl(L"javascript:alert(1)"));
+    EXPECT(!QrDecoder::IsWebUrl(L"file:///C:/Windows/win.ini"));
+    EXPECT(!QrDecoder::IsWebUrl(L"cmd:/c calc"));
+    EXPECT(!QrDecoder::IsWebUrl(L"ms-msdt:/id PCWDiagnostic"));
+    EXPECT(!QrDecoder::IsWebUrl(L"https://example.com/has space"));
+    EXPECT(!QrDecoder::IsWebUrl(L"https://"));
+    EXPECT(!QrDecoder::IsWebUrl(L"https:///nohost"));
+    EXPECT(!QrDecoder::IsWebUrl(L"plain text hello"));
+
+    std::vector<QrCodeItem> items;
+
+    // 2. Standard white-bg URL QR code
+    {
+        const int mod = 6, pad = 24, sz = 33 * mod + pad * 2;
+        auto img = MakeSolidBgra(sz, sz, 255, 255, 255);
+        DrawQrMatrix(img, sz, sz, kUrlQr, 33, pad, pad, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1);
+        EXPECT(items[0].text == kExpectedUrl);
+        EXPECT(items[0].isUrl);
+    }
+
+    // 3. Chinese UTF-8 QR code
+    {
+        const int mod = 6, pad = 24, sz = 29 * mod + pad * 2;
+        auto img = MakeSolidBgra(sz, sz, 255, 255, 255);
+        DrawQrMatrix(img, sz, sz, kZhQr, 29, pad, pad, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1);
+        EXPECT(items[0].text == kExpectedZh);
+        EXPECT(!items[0].isUrl);
+    }
+
+    // 4. Tight-cropped 0px quiet zone QR code
+    {
+        const int mod = 6, sz = 33 * mod;
+        auto img = MakeSolidBgra(sz, sz, 255, 255, 255);
+        DrawQrMatrix(img, sz, sz, kUrlQr, 33, 0, 0, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedUrl);
+    }
+
+    // 5. Dark-mode inverted QR code (white modules on #181A1F background)
+    {
+        const int mod = 6, pad = 20, sz = 33 * mod + pad * 2;
+        auto img = MakeSolidBgra(sz, sz, 0x18, 0x1A, 0x1F);
+        DrawQrMatrix(img, sz, sz, kUrlQr, 33, pad, pad, mod, 255, 255, 255, 0x18, 0x1A, 0x1F);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedUrl);
+    }
+
+    // 6. Mixed dark-bg window with small low-contrast gray-on-white QR card (adaptive threshold pass)
+    {
+        const int w = 520, h = 380;
+        auto img = MakeSolidBgra(w, h, 24, 26, 32);
+        const int mod = 4, cardPad = 12, qrPx = 29 * mod;
+        const int cx = 310, cy = 190;
+        for (int y = cy - cardPad; y < cy + qrPx + cardPad; ++y) {
+            for (int x = cx - cardPad; x < cx + qrPx + cardPad; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4;
+                img[off + 0] = 242; img[off + 1] = 242; img[off + 2] = 242; img[off + 3] = 255;
+            }
+        }
+        DrawQrMatrix(img, w, h, kZhQr, 29, cx, cy, mod, 115, 115, 115, 242, 242, 242);
+        EXPECT(QrDecoder::DecodeBgra(img, w, h, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedZh);
+    }
+
+    // 7. Tiny 2px-per-module QR code (2x bilinear upscale pass)
+    {
+        const int mod = 2, pad = 8, sz = 33 * mod + pad * 2;
+        auto img = MakeSolidBgra(sz, sz, 255, 255, 255);
+        DrawQrMatrix(img, sz, sz, kUrlQr, 33, pad, pad, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedUrl);
+    }
+
+    // 8. Horizontally mirrored QR code (quirc_flip retry)
+    {
+        const int mod = 6, pad = 20, sz = 33 * mod + pad * 2;
+        auto img = MakeSolidBgra(sz, sz, 255, 255, 255);
+        DrawQrMatrix(img, sz, sz, kUrlQr, 33, pad, pad, mod, 0, 0, 0, 255, 255, 255, true);
+        EXPECT(QrDecoder::DecodeBgra(img, sz, sz, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedUrl);
+    }
+
+    // 9. Multi-QR image side-by-side returns 2 unique items; duplicate QR collapses to 1
+    {
+        const int mod = 6, w = 520, h = 260;
+        auto img = MakeSolidBgra(w, h, 255, 255, 255);
+        DrawQrMatrix(img, w, h, kUrlQr, 33, 24, 30, mod, 0, 0, 0, 255, 255, 255);
+        DrawQrMatrix(img, w, h, kZhQr, 29, 280, 42, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(img, w, h, items));
+        EXPECT(items.size() == 2);
+        bool sawUrl = false, sawZh = false;
+        for (const auto& it : items) {
+            if (it.text == kExpectedUrl && it.isUrl) sawUrl = true;
+            if (it.text == kExpectedZh && !it.isUrl) sawZh = true;
+        }
+        EXPECT(sawUrl && sawZh);
+
+        auto dupImg = MakeSolidBgra(w, h, 255, 255, 255);
+        DrawQrMatrix(dupImg, w, h, kUrlQr, 33, 24, 30, mod, 0, 0, 0, 255, 255, 255);
+        DrawQrMatrix(dupImg, w, h, kUrlQr, 33, 270, 30, mod, 0, 0, 0, 255, 255, 255);
+        EXPECT(QrDecoder::DecodeBgra(dupImg, w, h, items));
+        EXPECT(items.size() == 1 && items[0].text == kExpectedUrl);
+    }
+
+    // 10. Non-QR solid and noisy images return false cleanly
+    {
+        auto solid = MakeSolidBgra(180, 180, 240, 240, 240);
+        EXPECT(!QrDecoder::DecodeBgra(solid, 180, 180, items));
+        EXPECT(items.empty());
+
+        std::vector<uint8_t> noise(180 * 180 * 4);
+        uint32_t seed = 123456789u;
+        for (size_t i = 0; i < noise.size(); i += 4) {
+            seed = seed * 1664525u + 1013904223u;
+            const uint8_t v = static_cast<uint8_t>(seed >> 24);
+            noise[i + 0] = v; noise[i + 1] = v; noise[i + 2] = v; noise[i + 3] = 255;
+        }
+        EXPECT(!QrDecoder::DecodeBgra(noise, 180, 180, items));
+        EXPECT(items.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -473,10 +702,11 @@ int main() {
 
     TestWindowDetector();
     TestMosaicAndPixelSampling();
-    TestAnnotationManagerSecondaryEditAndUndoRedo();
+    TestAnnotationManagerUndoRedo();
     TestArrowGeometryAndImageExport();
     TestOcrTextNormalizer();
     TestScrollStitcherBasicAndSticky();
+    TestQrDecoder();
 
     if (SUCCEEDED(hr)) {
         CoUninitialize();
